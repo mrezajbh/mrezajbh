@@ -15,6 +15,7 @@ code paths. Run:  python tests_v3.py
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -137,7 +138,8 @@ def test_piecewise_validation_and_interp():
 
 def test_bootstrap_on_real_results():
     """Bootstrap reproduces the paper's point estimates and brackets them."""
-    real = Path("/home/claude/bundle/price_maker_paper_final/results/impact_results_long.csv")
+    real = Path(os.environ.get("OMIE_PILOT_RESULTS",
+                                "/home/claude/bundle/price_maker_paper_final/results/impact_results_long.csv"))
     if not real.exists():
         print("SKIP test_bootstrap_on_real_results (real CSV not present)")
         return
@@ -198,10 +200,10 @@ def test_quarter_hour_resolution():
         tmp = Path(tmp)
         cache = tmp / "cache"
         cache.mkdir()
-        write_synthetic_omie_day(cache, "2025-06-01", periods=96, p0=60.0)
+        write_synthetic_omie_day(cache, "2025-10-02", periods=96, p0=60.0)
         out = tmp / "out_qh"
         rc = m.main([
-            "--start", "2025-06-01", "--end", "2025-06-01",
+            "--start", "2025-10-02", "--end", "2025-10-02",
             "--country", "ES", "--order-sizes", "100,1000",
             "--daily-energy", "1000", "--max-power", "500", "--step", "500",
             "--period-minutes", "15", "--bootstrap-reps", "20",
@@ -212,6 +214,80 @@ def test_quarter_hour_resolution():
         assert int(res["periods_in_day"].iloc[0]) == 96, "did not infer 96 periods"
         assert int(res["configured_period_minutes"].iloc[0]) == 15
         print("PASS test_quarter_hour_resolution (96-period day handled; period_to_int OK)")
+
+
+def test_power_to_energy_conversion():
+    """OMIE v1.37 MW columns are duration-scaled; MWh input is unchanged."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = Path(tmp)
+        for periods, minutes in ((24, 60), (92, 15), (96, 15), (100, 15)):
+            write_synthetic_omie_day(cache, "2025-10-02", periods=periods)
+            path = cache / "curva_pbc_20251002.1"
+            original = path.read_text(encoding="latin1")
+            # Exercise the historical energy schema at either resolution.
+            energy = m.read_curve_file(path)
+            assert energy.mwh.eq(150.0).all()
+            assert energy.attrs["period_minutes"] == minutes
+            # Exercise OMIE's actual power header, with HxQn labels for QH.
+            rows = original.replace("Hora;", "Periodo;").replace(
+                "Energia Compra/Venta", "Potencia Compra/Venta").splitlines()
+            if minutes == 15:
+                for i in range(3, len(rows)):
+                    period, rest = rows[i].split(";", 1)
+                    hour, quarter = divmod(int(period) - 1, 4)
+                    rows[i] = f"H{hour + 1}Q{quarter + 1};{rest}"
+            path.write_text("\n".join(rows) + "\n", encoding="latin1")
+            power = m.read_curve_file(path)
+            assert power.period.nunique() == periods
+            assert power.period.max() == periods
+            assert power.mwh.eq(150.0 * minutes / 60).all()
+            assert power.attrs["period_minutes"] == minutes
+            cfg = m.parse_args(["--start", "2025-10-02", "--end", "2025-10-02",
+                                "--cache-dir", str(cache), "--no-download",
+                                "--period-minutes", str(minutes)])
+            assert cfg.max_power == 250.0 * minutes / 60
+            assert cfg.step == 25.0 * minutes / 60
+            _, _, cov = m.load_days_robust(cfg)
+            assert cov.status.iloc[0] == "loaded", cov.reason.iloc[0]
+            other = m.parse_args(["--start", "2025-10-02", "--end", "2025-10-02",
+                                  "--cache-dir", str(cache), "--no-download",
+                                  "--period-minutes", str(60 if minutes == 15 else 15)])
+            _, _, rejected = m.load_days_robust(other)
+            assert rejected.status.iloc[0] == "skipped_parse_error"
+            assert "input MTU" in rejected.reason.iloc[0]
+
+        # A missing price period cannot silently create an incomplete schedule.
+        price = cache / "marginalpdbc_20251002.1"
+        lines = price.read_text().splitlines()
+        price.write_text("\n".join(lines[:2] + lines[3:]) + "\n")
+        _, _, rejected = m.load_days_robust(cfg)
+        assert rejected.status.iloc[0] == "skipped_parse_error"
+        assert "period keys" in rejected.reason.iloc[0]
+    print("PASS test_power_to_energy_conversion (hourly, 92/96/100-period, mismatches)")
+
+
+def test_real_omie_resolution():
+    """Optional real-file regression; set OMIE_REAL_CACHE to the local data folder."""
+    cache_env = os.environ.get("OMIE_REAL_CACHE")
+    if not cache_env:
+        print("SKIP test_real_omie_resolution (OMIE_REAL_CACHE not set)")
+        return
+    cache = Path(cache_env)
+    cases = (
+        ("2024-01-01", 60, 24, 380.7, 63.33),
+        ("2025-09-30", 60, 24, 441.5, 95.46),
+        ("2025-10-02", 15, 96, 118.575, 105.68),
+        ("2025-10-26", 15, 100, 1.8, 105.19),
+    )
+    for date, mtu, periods, first_mwh, first_price in cases:
+        cfg = m.parse_args(["--start", date, "--end", date, "--cache-dir", str(cache),
+                            "--no-download", "--period-minutes", str(mtu)])
+        curves, prices, coverage = m.load_days_robust(cfg)
+        assert coverage.status.iloc[0] == "loaded", coverage.reason.iloc[0]
+        assert set(curves.period) == set(prices.period) == set(range(1, periods + 1))
+        assert np.isclose(curves.mwh.iloc[0], first_mwh)
+        assert np.isclose(prices.price_spain.iloc[0], first_price)
+    print("PASS test_real_omie_resolution (four official curve/price file pairs)")
 
 
 def test_price_responsive_output():
@@ -247,6 +323,8 @@ def main() -> int:
         test_bootstrap_on_real_results,
         test_full_pipeline_synthetic,
         test_quarter_hour_resolution,
+        test_power_to_energy_conversion,
+        test_real_omie_resolution,
         test_price_responsive_output,
     ]
     failed = 0

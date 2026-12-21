@@ -76,17 +76,56 @@ the model implements the mechanism but does not invent an elasticity. Block / ex
 orders are not yet implemented — their acceptance economics require an explicit surplus
 criterion and are the natural next extension.
 
-### 4. Hourly vs 15-minute resolution
-Period counts are inferred from the data (never assumed to be 24), so a 96-period day flows
-through unchanged. `--period-minutes 15` documents the market time unit and is recorded in
-`resolution_report.csv`. The `HxQx` quarter-hour period labels are already parsed.
+### 4. Hourly vs 15-minute resolution — corrected and validated (21 December 2026)
 
-**Honest limit:** the exact 15-minute OMIE file schema (column layout / sentinels) should be
-confirmed against a real downloaded sample before production use — none was available to test
-against here, so the reader is written to be tolerant rather than hard-coded to a guessed
-format.
+OMIE's newer `Potencia Compra/Venta` curve column is **power (MW)**, not MWh.
+See [OMIE's public file format v1.37, §5.1.3.1, p. 24](https://www.omie.es/sites/default/files/2025-09/formato_ficheros_inf_pub_137.pdf#page=24).
+The original reader renamed this column to `mwh` without scaling. That was
+numerically correct for hourly power but overstated quarter-hour curve quantities
+by a factor of four. The updated reader converts power exactly once:
+
+`energy_MWh = power_MW × period_minutes / 60`
+
+The historical `Energia/Energía Compra/Venta` column is already MWh and is not
+scaled. Period identifiers are inferred from the file (including `HxQn` labels).
+The loader checks the configured MTU and matching curve/price keys, skipping
+invalid or mismatched days with a reason in `data_coverage.csv`. Split ranges
+that span the hourly-to-quarter-hour transition into separate runs. A fall-back day
+has 100 15-minute periods (25 hours); the resolution report now includes
+`delivery_day_hours` rather than inferring the duration of a period from a
+fixed 24-hour day.
+
+All order sizes, daily energy, per-period scheduling limits and discretization
+steps are in **MWh** (not MW). If omitted on the CLI, `--max-power` and `--step`
+scale the previous 250 MW and 25 MW defaults to the configured MTU. Explicit
+values retain their MWh-per-period meaning. For a 250 MW physical load at 15 min,
+use 62.5 MWh/period; 12.5 MWh is a valid explicit step for a 1,000 MWh daily target.
+For equal physical shock power across market time units, also scale the
+`--order-sizes` values: a 1,000 MW shock means 250 MWh per quarter-hour.
+
+**Real-data validation** (official OMIE curve and marginal price file pairs,
+version `.1`):
+
+| Delivery date | Periods | Check |
+|---|---:|---|
+| 2024-01-01 to 2024-01-07 | 168 | Old vs corrected v3, full ES pipeline |
+| 2025-09-30 | 24 | Hourly MW schema, matched price/curve keys |
+| 2025-10-02 | 96 | 474.3 MW → 118.575 MWh; full ES pipeline |
+| 2025-10-26 | 100 | Clock-change day, 7.2 MW → 1.8 MWh; full ES pipeline |
+
+All 17 comparable hourly output CSVs were byte-identical (including impact,
+scheduling, costs, and diagnostics) using 20 bootstrap replications in both runs;
+only `resolution_report.csv` gains the new day-hours column. The original
+168-period pilot's anchored 1,000 MWh median and p95 remain 3.775 and 17.524 €/MWh
+at reported precision. Both real quarter-hour schedules met the 1,000 MWh
+daily target with no interval exceeding 62.5 MWh, for both mechanisms and
+both policies. A synthetic 92-period spring clock-change day is also covered
+by the regression tests. These are software-validation runs, not new empirical
+conclusions or a full EUPHEMIA replication.
 
 ## Usage
+
+Install the dependencies: `pip install pandas numpy matplotlib requests tabulate`.
 
 ```bash
 # Reproduces v2 exactly (default inelastic, single zone):
@@ -107,9 +146,10 @@ python omie_price_maker_model_v3.py \
   --demand-bid elastic --demand-elasticity 0.3 --demand-ref-price 60 \
   --cache-dir raw_cache --no-download --out out_v3_elastic
 
-# Quarter-hour resolution (when 15-minute inputs exist):
+# Real quarter-hour example, 250 MW load, 1,000 MWh/day:
 python omie_price_maker_model_v3.py \
-  --start 2025-06-01 --end 2025-06-07 --country ES --period-minutes 15 \
+  --start 2025-10-02 --end 2025-10-02 --country ES --period-minutes 15 \
+  --daily-energy 1000 --max-power 62.5 --step 12.5 \
   --cache-dir raw_cache_15min --no-download --out out_v3_qh
 ```
 
@@ -122,7 +162,7 @@ New CLI flags: `--zones`, `--period-minutes`, `--bootstrap-reps`, `--ci-level`, 
 |---|---|---|
 | `data_coverage.csv` | 2 | per-day load status / skip reason |
 | `confidence_intervals.csv` | 2 | day-cluster bootstrap CIs for every headline statistic |
-| `resolution_report.csv` | 4 | inferred periods-per-day and configured MTU |
+| `resolution_report.csv` | 4 | inferred periods-per-day, configured MTU and delivery-day hours |
 | `curve_validation.csv` | 1 | `N(p)` monotonicity + local slope at `p0` |
 | `anchoring_sensitivity.csv` | 1 | impact under ± own-residual anchor shifts |
 | `impact_bracket.csv`, `impact_bracket_summary.csv` | 1 | lower/central/upper mechanism bounds |
@@ -133,9 +173,20 @@ New CLI flags: `--zones`, `--period-minutes`, `--bootstrap-reps`, `--ci-level`, 
 ```bash
 python tests_v3.py
 ```
-Seven checks: inelastic ≡ anchored (exact), elastic monotonicity, piecewise validation,
-bootstrap reproducing the paper numbers on the real CSV, full synthetic pipeline incl. a
-skipped missing day, quarter-hour handling, and the price-responsive output path.
+The suite checks inelastic equivalence, elastic and piecewise bids, synthetic
+end-to-end hourly and quarter-hour pipelines, MW/MWh conversion and validity
+of 23/24/25-hour delivery days, mismatched MTU/keys, and price-responsive output.
+Optional real-file and pilot-statistics tests can be enabled using:
+
+```bash
+OMIE_REAL_CACHE=raw_cache OMIE_PILOT_RESULTS=out_v3/impact_results_long.csv python tests_v3.py
+```
+
+The cache should contain the four official curve/price file pairs listed above
+(use 2024-01-01 for the hourly reader check), named
+`curva_pbc_YYYYMMDD.1` and `marginalpdbc_YYYYMMDD.1`. The output CSV for the
+pilot-statistics check should come from the full 2024-01-01 to 2024-01-07 run.
+No real market data files are bundled in the regression suite.
 
 ## Files
 

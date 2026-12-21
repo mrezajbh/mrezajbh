@@ -52,11 +52,11 @@ The additions target the four documented limitations of the v2 paper:
    constant-elasticity form whose elasticity the user supplies) is an input, not
    an assumption baked into the code.
 
-4. Market time unit. Period counts are inferred from the data rather than fixed
-   at 24, and an explicit --period-minutes flag documents the resolution, so the
-   same diagnostic runs at quarter-hour resolution when 15-minute inputs are
-   provided. (The exact 15-minute OMIE file schema should be confirmed against a
-   real sample before production use.)
+4. Market time unit. Hourly energy columns are already MWh; OMIE's newer
+   power column is MW and is converted to MWh using the period duration.
+   The reader recognises HxQn labels and numeric period IDs, including
+   clock-change days. --period-minutes checks the input resolution.
+   Scheduling and demand shocks remain denominated in MWh per period.
 
 Core empirical object
 
@@ -119,15 +119,15 @@ python omie_price_maker_model_v3.py \
   --demand-bid elastic --demand-elasticity 0.3 --demand-ref-price 60 \
   --cache-dir raw_cache --no-download --out out_v3_elastic
 
-# Quarter-hour resolution (when 15-minute inputs are available):
+# Quarter-hour resolution (250 MW capacity = 62.5 MWh/period):
 python omie_price_maker_model_v3.py \
-  --start 2025-06-01 --end 2025-06-07 --country ES \
-  --period-minutes 15 \
+  --start 2025-10-02 --end 2025-10-02 --country ES \
+  --period-minutes 15 --daily-energy 1000 --max-power 62.5 --step 12.5 \
   --cache-dir raw_cache_15min --no-download --out out_v3_qh
 
 Dependencies
 ------------
-pip install pandas numpy matplotlib requests
+pip install pandas numpy matplotlib requests tabulate
 """
 
 from __future__ import annotations
@@ -526,6 +526,13 @@ def period_to_int(x) -> int:
 
 
 def read_curve_file(path: Path) -> pd.DataFrame:
+    """Read the OMIE curve in MWh per delivery period (never MW).
+
+    OMIE v1.37, section 5.1.3.1, defines Potencia Compra/Venta in MW.
+    HxQn labels identify 15-minute periods, including the clock-change
+    days. Numeric IDs above 25 also identify quarter-hour files.
+    The older Energia/Energía column is already MWh and is not scaled.
+    """
     df = pd.read_csv(
         path,
         sep=";",
@@ -538,6 +545,7 @@ def read_curve_file(path: Path) -> pd.DataFrame:
     df.columns = [str(c).strip() for c in df.columns]
     df = df.loc[:, ~df.columns.str.contains(r"^Unnamed")]
 
+    is_power_column = "Potencia Compra/Venta" in df.columns
     rename_map = {}
     for c in df.columns:
         cs = str(c).strip()
@@ -563,16 +571,22 @@ def read_curve_file(path: Path) -> pd.DataFrame:
         raise ValueError(f"Missing columns {missing} in {path}. Found: {df.columns.tolist()}")
 
     df = df.dropna(subset=required).copy()
+    quarter_labels = df["period"].astype(str).str.strip().str.fullmatch(r"H[0-9]+Q[1-4]")
     df["period"] = df["period"].map(period_to_int).astype(int)
+    period_minutes = 15 if quarter_labels.any() or df["period"].max() > 25 else 60
     df["date"] = pd.to_datetime(df["date"], format="%d/%m/%Y", errors="coerce")
     df["zone"] = df["zone"].astype(str).str.strip()
     df["side"] = df["side"].astype(str).str.strip()  # C=Compra/buy, V=Venta/sell
     df["flag"] = df["flag"].astype(str).str.strip()  # O=offered, C=matched
     df["mwh"] = pd.to_numeric(df["mwh"], errors="coerce")
+    if is_power_column and period_minutes != 60:
+        df["mwh"] *= period_minutes / 60.0
     df["price"] = pd.to_numeric(df["price"], errors="coerce")
     df = df.dropna(subset=["date", "mwh", "price"])
     df = df[df["mwh"] > 0].copy()
-    return df[required]
+    result = df[required]
+    result.attrs["period_minutes"] = period_minutes
+    return result
 
 
 def read_price_file(path: Path) -> pd.DataFrame:
@@ -1326,6 +1340,19 @@ def load_days_robust(cfg: Config) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
             pdf = read_price_file(price_path)
             if cdf.empty or pdf.empty:
                 raise ValueError("empty curve or price frame after parsing")
+            if cdf.attrs["period_minutes"] != cfg.period_minutes:
+                raise ValueError(
+                    f"input MTU is {cdf.attrs['period_minutes']} minutes, "
+                    f"but --period-minutes is {cfg.period_minutes}; split mixed-MTU runs"
+                )
+            curve_keys = set(zip(cdf["date"], cdf["period"]))
+            price_keys = set(zip(pdf["date"], pdf["period"]))
+            expected_counts = (23, 24, 25) if cfg.period_minutes == 60 else (92, 96, 100)
+            if (len(price_keys) != len(pdf) or curve_keys != price_keys
+                    or len(price_keys) not in expected_counts
+                    or set(pdf["date"]) != {pd.Timestamp(d)}
+                    or set(pdf["period"]) != set(range(1, len(pdf) + 1))):
+                raise ValueError("incomplete or mismatched curve/price period keys")
             curve_frames.append(cdf)
             price_frames.append(pdf)
         except FileNotFoundError as exc:
@@ -1357,6 +1384,7 @@ def summarise_resolution(period_curves: Mapping[Tuple[pd.Timestamp, int], "Perio
             "periods_in_day": n,
             "configured_period_minutes": cfg.period_minutes,
             "implied_minutes_per_period_if_24h": round(24 * 60 / n, 3) if n else np.nan,
+            "delivery_day_hours": n * cfg.period_minutes / 60.0,
         }
         for dt, n in sorted(by_day.items())
     ]
@@ -1638,8 +1666,10 @@ def parse_args(argv: Optional[List[str]] = None) -> Config:
     parser.add_argument("--zones", default=None, help="comma-separated zones to run and combine, e.g. ES,PT (overrides --country)")
     parser.add_argument("--order-sizes", default="10,50,100,250,500,1000", help="comma-separated MWh shocks")
     parser.add_argument("--daily-energy", type=float, default=1000.0, help="MWh/day in flexible-load example")
-    parser.add_argument("--max-power", type=float, default=250.0, help="max MWh per period")
-    parser.add_argument("--step", type=float, default=25.0, help="MWh discretization step for dynamic program")
+    parser.add_argument("--max-power", type=float, default=None,
+                        help="max MWh per period (default: 250 MW times period duration)")
+    parser.add_argument("--step", type=float, default=None,
+                        help="MWh discretization step (default: 25 MW times period duration)")
     parser.add_argument("--bid-price", type=float, default=3000.0, help="buyer bid price cap in €/MWh")
     parser.add_argument(
         "--mechanisms",
@@ -1651,7 +1681,8 @@ def parse_args(argv: Optional[List[str]] = None) -> Config:
     parser.add_argument("--no-download", action="store_true", help="use files already present in cache-dir")
     parser.add_argument("--overwrite", action="store_true", help="re-download files if present")
     # v3 options
-    parser.add_argument("--period-minutes", type=int, default=60, help="market time unit in minutes (15 for quarter-hour inputs)")
+    parser.add_argument("--period-minutes", type=int, choices=(15, 60), default=60,
+                        help="market time unit in minutes; must match input files")
     parser.add_argument("--bootstrap-reps", type=int, default=1000, help="day-cluster bootstrap replications for confidence intervals")
     parser.add_argument("--ci-level", type=float, default=0.95, help="confidence level for reported intervals")
     parser.add_argument("--seed", type=int, default=0, help="RNG seed for reproducible bootstrap")
@@ -1660,6 +1691,11 @@ def parse_args(argv: Optional[List[str]] = None) -> Config:
     parser.add_argument("--demand-ref-price", type=float, default=0.0, help="reference price for --demand-bid elastic (user supplied)")
     parser.add_argument("--demand-bid-file", default=None, help="CSV with price,quantity columns for --demand-bid piecewise")
     args = parser.parse_args(argv)
+    period_hours = args.period_minutes / 60.0
+    if args.max_power is None:
+        args.max_power = 250.0 * period_hours
+    if args.step is None:
+        args.step = 25.0 * period_hours
 
     mechs_raw = [x.strip() for x in args.mechanisms.split(",") if x.strip()]
     if "all" in mechs_raw:
