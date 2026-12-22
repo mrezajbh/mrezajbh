@@ -1,0 +1,51 @@
+{
+  "capacity_mode": "expanded",
+  "legacy_max_renewable_MWh_y": 16521892.00277825,
+  "minimum_required_MWh_y": 29740462.499999996,
+  "outage_days_allowed": 30.0,
+  "minimum_methanol_t_y": 502500.0,
+  "delivered_methanol_t_y": 516082.03837384656,
+  "actual_deficit_hours": 641,
+  "flagged_deficit_hours": 641.0,
+  "maximum_deficit_hours": 720.0,
+  "full_load_equivalent_shortfall_hours": 502.687386018455,
+  "capex_MEUR": 46315.60936601732,
+  "annual_cost_MEUR_y": 4886.950973146542,
+  "lcoc_EUR_t": 9469.32969910196,
+  "lcoc_lower_bound_EUR_t": 9469.329699101954,
+  "lcoc_certified_within_EUR_t": 5.204170427930421e-12,
+  "gross_renewable_MWh_y": 36574557.26594949,
+  "curtailed_MWh_y": 5494173.811062526,
+  "hydrogen_t_y": 64510.25479673054,
+  "carbon_monoxide_t_y": 451571.78357711213,
+  "capacities_MW_MWh_t": {
+    "wind": 11605.279068063275,
+    "pv": 22245.806468819268,
+    "electrolyzer": 1316.452129025161,
+    "plasma": 4517.337328767123,
+    "battery": 20827.231690057753,
+    "h2tank": 860.4452054794519,
+    "cotank": 6023.1164383561645,
+    "synthesis": 25.0
+  },
+  "iterations": [
+    {
+      "iteration": 1,
+      "lcoc_EUR_t": 9485.862335075797,
+      "lower_bound_EUR_t": 8787.37756673289,
+      "solver_status": 9
+    },
+    {
+      "iteration": 2,
+      "lcoc_EUR_t": 9469.329699102078,
+      "lower_bound_EUR_t": 9468.882839607128,
+      "solver_status": 2
+    },
+    {
+      "iteration": 3,
+      "lcoc_EUR_t": 9469.32969910196,
+      "lower_bound_EUR_t": 9469.329699101954,
+      "solver_status": 2
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "delivered_methanol_t_y": 543999.8339589387,
+  "actual_deficit_hours": 107,
+  "meets_minimum_delivery": true,
+  "meets_maximum_deficit_hours": true,
+  "cost_EUR_t": 8983.3685013871,
+  "gross_renewable_MWh_y": 50809649.29907742,
+  "curtailed_MWh_y": 18472670.650426373,
+  "pv_capacity_factor": 0.12702956621004566,
+  "wind_capacity_factor": 0.2562896689497717,
+  "max_balance_residual": 9.404175216332078e-10
+}
