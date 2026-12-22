@@ -80,3 +80,33 @@ python -m unittest -v test_emethanol_optimization.py
 ```
 
 The optimization writes a summary JSON and representative-hour dispatch CSV. The regression tests check inputs, target consistency, energy infeasibility and a synthetic feasible case. Both real-data dispatches were additionally checked by expanding inventory trajectories to 8,760 hours and verifying all hourly balances, storage bounds, delivered production, shortage hours and cost.
+
+## Additional update: chronological capacity re-optimization
+
+The 30-day case was subsequently re-sized on all 8,760 chronological hours. Dropping the binary deficit-hour restriction while retaining annual delivery provides a valid lower bound; a restricted set of 720 lowest-output hours from that solution was then used for a feasible capacity re-optimization. Both transformed LPs terminated optimally (SciPy/HiGHS). The unrestricted chronological mixed-integer optimum lies within the resulting interval, not necessarily exactly at either endpoint.
+
+| Metric | LP relaxation (lower bound) | Feasible restricted-hour solution |
+|---|---:|---:|
+| LCOM (EUR/t) | 7,288.02 | 7,288.16 |
+| Delivered methanol (t/y) | 502,500 | 502,526 |
+| Hours below nameplate | 728 (not feasible) | 720 |
+| CAPEX (MEUR) | 34,149.73 | 34,152.28 |
+| Wind (MW) | 11,144.51 | 11,149.02 |
+| Solar (MW) | 8,541.58 | 8,536.00 |
+| Electrolyzer (MW) | 1,213.88 | 1,213.27 |
+| Plasma (MW) | 4,517.34 | 4,517.34 |
+| Battery (MWh) | 45.89 | 45.89 |
+| H2 inventory (t) | 1,188.98 | 1,189.94 |
+| CO inventory (t) | 6,023.12 | 6,023.12 |
+| Gross renewable generation (TWh/y) | 34.525 | 34.529 |
+| Normalized curtailment (TWh/y) | 4.783 | 4.785 |
+
+The optimality bracket is €0.13149/t wide (0.001804%), and the capacity-optimized design costs approximately 23% less than the corrected four-day design. The code normalizes simultaneous battery charge/discharge while preserving hourly balances and inventory. Original representative-day and fixed-capacity replay curtailment metrics are raw, nonunique solver outputs and should not be directly compared with this normalized figure. This is the preferred corrected design result for the specified 2018 case and inherited technology/cost assumptions, not an industrial commercial-cost estimate.
+
+Reproduce with the same weather inputs extracted into DK/:
+
+```bash
+python emethanol_chronological_sizing.py
+```
+
+[Chronological sizing code](emethanol_chronological_sizing.py) · [Lower-bound summary](emethanol_results/emethanol_30_chronological_lower_bound.json) · [Feasible summary](emethanol_results/emethanol_30_chronological_feasible.json)

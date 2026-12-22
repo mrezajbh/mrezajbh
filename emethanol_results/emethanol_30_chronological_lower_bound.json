@@ -1,0 +1,42 @@
+{
+  "mode": "relaxation",
+  "capacity_mode": "expanded",
+  "outage_days_allowed": 30,
+  "maximum_deficit_hours": 720,
+  "actual_deficit_hours": 728,
+  "allowed_hour_count": null,
+  "minimum_methanol_t_y": 502500,
+  "delivered_methanol_t_y": 502499.9999999377,
+  "lcoc_EUR_t": 7288.02429877374,
+  "capex_MEUR": 34149.725160702474,
+  "annual_cost_MEUR_y": 3662.2322101333502,
+  "capacities_MW_MWh_t": {
+    "wind": 11144.506724593897,
+    "pv": 8541.57888100056,
+    "electrolyzer": 1213.881967202549,
+    "plasma": 4517.337328767123,
+    "battery": 45.89041095890411,
+    "h2tank": 1188.9832364177844,
+    "cotank": 6023.1164383561645,
+    "synthesis": 25.0
+  },
+  "capex_components_MEUR": {
+    "wind": 12816.182733282982,
+    "pv": 4057.2499684752656,
+    "electrolyzer": 740.4679999935549,
+    "plasma": 13552.011986301368,
+    "battery": 11.472602739726028,
+    "h2tank": 475.5932945671138,
+    "cotank": 2409.246575342466,
+    "synthesis": 87.5
+  },
+  "gross_renewable_MWh_y": 34525393.791739866,
+  "curtailed_MWh_y": 4783032.111413134,
+  "hydrogen_t_y": 62812.49999999255,
+  "carbon_monoxide_t_y": 439687.49999994715,
+  "max_balance_residual": 1.6252670320682228e-09,
+  "solver_status": "Optimization terminated successfully. (HiGHS Status 7: Optimal)",
+  "battery_charge_MWh_y": 18991.80330305471,
+  "battery_discharge_MWh_y": 17092.622972748955,
+  "simultaneous_charge_discharge_removed_MWh": 44614369.7912941
+}
