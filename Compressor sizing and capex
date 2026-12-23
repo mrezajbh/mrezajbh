@@ -1,139 +1,263 @@
-import matplotlib.pyplot as plt
-import numpy as np
-#    gas_properties = 
-#        "Air": 1.4,
-#        "Nitrogen": 1.4,
-#        "Oxygen": 1.4,
-#        "Carbon Dioxide": 1.3,
-#        "Helium": 1.66,
-#        "Hydrogen": 1.41
+"""Compressor sizing and CAPEX: power, outlet temperature and cost of one compressor stage.
+
+The stage is adiabatic and the gas is an ideal gas with a constant ratio of heat capacities:
+
+    P  = gamma / (gamma - 1) * p1 * V1 * ((p2 / p1) ** ((gamma - 1) / gamma) - 1) / eta
+    T2 = T1 * (1 + ((p2 / p1) ** ((gamma - 1) / gamma) - 1) / eta)
+
+    P       shaft power in W
+    p1, p2  inlet and discharge pressure in Pa (absolute)
+    V1      volume flow at the inlet state (p1, T1) in m3/s
+    T1, T2  inlet and outlet temperature in K
+    gamma   ratio of the heat capacities, cp / cv
+    eta     isentropic efficiency: power of the reversible stage divided by the power of the real stage
+
+Where the two lines come from
+    Energy balance of a steady adiabatic stage: the work per mole is h2 - h1. For an ideal gas with a
+    constant heat capacity, h2 - h1 = cp * (T2 - T1) with cp = gamma * R / (gamma - 1). A reversible
+    adiabatic compression of that gas ends at T2s = T1 * (p2 / p1) ** ((gamma - 1) / gamma). The mole
+    flow is p1 * V1 / (R * T1) by the ideal gas law, so R and T1 cancel in the power. The real stage
+    needs the reversible work divided by eta, and the same balance gives T2.
+
+How it was checked (test_compressor_sizing.py)
+    Against the isentropic work and outlet temperature of the reference equations of state in
+    CoolProp 8.1.0, for an inlet at 25 degrees C and 1 bar and a discharge at 3, 5, 10 and 20 bar,
+    with the ratios of GAMMA below. The power agrees within 0.4% for air, nitrogen, helium and
+    hydrogen and within 3% for carbon dioxide. The outlet temperature of the formula is higher than
+    that of the equations of state: at 20 bar by 12 K for air and by 36 K for carbon dioxide. The
+    formula keeps the heat capacity of 25 degrees C, and the heat capacity of these gases rises with
+    the temperature. Oxygen is not in this comparison: the paper of its equation of state covers
+    temperatures up to 300 K.
+
+Limits
+    One stage without cooling. No real-gas behaviour: at high pressure, with several stages and
+    coolers, or near condensation, use an equation of state, for example the tool on
+    https://mrezajbh.dk/tool-gas-compression.html. No losses of the motor or the gear.
+
+What was corrected in December 2026
+    1. The power was gamma * flow * (p2 - p1) / efficiency. That is not the work of compression: for
+       air from 1 to 10 bar it gives 3.87 times the isentropic power.
+    2. The flow is entered per minute, and the result was printed as kW without the division by 60.
+    3. The power was multiplied by T / 298. At a given volume flow at the inlet, the power of an ideal
+       gas does not depend on the temperature. The flow is now counted at the inlet state, and the
+       temperature gives the outlet temperature.
+    4. The program stopped with a NameError, because get_input was defined inside the class, and the
+       entered inlet pressure was passed in the place of the temperature.
+    5. An optional entry left empty could not take its default: the questions started again.
+    6. The cost figures (800 per kW, a factor of 1.2 for stainless steel, 500 plus 0.05 per kW for
+       maintenance) had no source. They are entries now and have no default.
+    7. The heat capacity ratios were rounded figures in a comment. GAMMA holds computed ones.
+
+Sources
+    CoolProp 8.1.0: I. H. Bell, J. Wronski, S. Quoilin and V. Lemort, Industrial & Engineering
+    Chemistry Research 53, 2498-2508 (2014), https://doi.org/10.1021/ie4033999. The equations of state
+    that it uses for the six gases are named in test_compressor_sizing.py.
+"""
+
+# Ratio of the ideal-gas heat capacities at 25 degrees C (298.15 K), cp0 / (cp0 - R), computed with
+# CoolProp 8.1.0. test_compressor_sizing.py computes them again when CoolProp is installed.
+GAMMA = {
+    "Air": 1.4000,
+    "Nitrogen": 1.3995,
+    "Oxygen": 1.3948,
+    "Carbon Dioxide": 1.2884,
+    "Helium": 1.6667,
+    "Hydrogen": 1.4052,
+}
+
 
 class Compressor:
     """
-    Represents a compressor with flow rate, discharge pressure, efficiency, and estimated CAPEX.
+    One adiabatic compressor stage for an ideal gas with a constant ratio of heat capacities.
+
+    flow_rate           volume flow at the inlet state in cubic meters per minute (m^3/min)
+    discharge_pressure  in bar (absolute)
+    efficiency          isentropic efficiency (above 0, at most 1)
+    material            a label for the printout; it changes no number
+    gamma               ratio of the heat capacities cp / cv of the gas (above 1), see GAMMA
+    temperature         inlet temperature in Kelvin
+    inlet_pressure      in bar (absolute), below the discharge pressure
     """
 
-    def __init__(self, flow_rate, discharge_pressure, efficiency, material="Steel", cp=1.4, temperature=298, inlet_pressure=1.0):
-        self.flow_rate = flow_rate  # in cubic meters per minute (m^3/min)
-        self.discharge_pressure = discharge_pressure  # in bar
-        self.efficiency = efficiency  # efficiency ratio (0 to 1)
+    def __init__(self, flow_rate, discharge_pressure, efficiency, material="Steel", gamma=1.4, temperature=298.15, inlet_pressure=1.0):
+        self.flow_rate = flow_rate
+        self.discharge_pressure = discharge_pressure
+        self.efficiency = efficiency
         self.material = material
-        self.cp = cp  # Specific heat ratio of the gas
-        self.temperature = temperature  # Temperature in Kelvin
-        self.inlet_pressure = inlet_pressure  # Pressure in bar (optional argument)
+        self.gamma = gamma
+        self.temperature = temperature
+        self.inlet_pressure = inlet_pressure
+        self._check(flow_rate, discharge_pressure, efficiency, gamma, temperature, inlet_pressure)
 
-        if self.efficiency <= 0:
-            raise ValueError("Efficiency cannot be zero or negative")
+    @staticmethod
+    def _check(flow_rate, discharge_pressure, efficiency, gamma, temperature, inlet_pressure):
+        if not flow_rate > 0:
+            raise ValueError("Flow rate must be above zero")
+        if not inlet_pressure > 0:
+            raise ValueError("Inlet pressure must be above zero")
+        if not discharge_pressure > inlet_pressure:
+            raise ValueError("Discharge pressure must be above the inlet pressure")
+        if not 0 < efficiency <= 1:
+            raise ValueError("Efficiency must be above 0 and at most 1")
+        if not gamma > 1:
+            raise ValueError("The ratio of the heat capacities must be above 1")
+        if not temperature > 0:
+            raise ValueError("Temperature must be above zero Kelvin")
 
-    def calculate_power(self, temperature=None, inlet_pressure=None, cp=None, efficiency=None):
+    def _values(self, inlet_pressure, gamma, efficiency, temperature=None):
+        inlet_pressure = self.inlet_pressure if inlet_pressure is None else inlet_pressure
+        gamma = self.gamma if gamma is None else gamma
+        efficiency = self.efficiency if efficiency is None else efficiency
+        temperature = self.temperature if temperature is None else temperature
+        self._check(self.flow_rate, self.discharge_pressure, efficiency, gamma, temperature, inlet_pressure)
+        return inlet_pressure, gamma, efficiency, temperature
+
+    def calculate_power(self, inlet_pressure=None, gamma=None, efficiency=None):
         """
-        Calculates power consumption considering temperature, inlet pressure, and specific heat ratio.
+        Shaft power in kW. An argument left out takes the value of the compressor.
         """
-        temperature = temperature or self.temperature  # Temperature in Kelvin
-        inlet_pressure = inlet_pressure or self.inlet_pressure  # Pressure in bar
-        cp = cp or self.cp  # Specific heat ratio
-        efficiency = efficiency or self.efficiency  # Efficiency ratio (0 to 1)
+        inlet_pressure, gamma, efficiency, _ = self._values(inlet_pressure, gamma, efficiency)
+        p1 = inlet_pressure * 1e5                  # bar to Pa
+        p2 = self.discharge_pressure * 1e5
+        v1 = self.flow_rate / 60.0                 # m^3/min to m^3/s
+        exponent = (gamma - 1.0) / gamma
+        isentropic_power = gamma / (gamma - 1.0) * p1 * v1 * ((p2 / p1) ** exponent - 1.0)   # W
+        return isentropic_power / efficiency / 1e3
 
-        # Convert pressure from bar to pascal for calculations
-        inlet_pressure_pascal = inlet_pressure * 1e5  # 1 bar = 100,000 Pascals
-
-        # Assuming ideal gas behavior, calculate the power
-        # Note: This formula is a simplified representation and might need adjustment for specific use cases
-        power = ((cp * self.flow_rate / efficiency) *
-                 (self.discharge_pressure * 1e5 - inlet_pressure_pascal) *
-                 (temperature / 298)) / 1e3  # Convert to kW
-
-        return power
-
-    def estimate_maintenance_cost(self, base_cost=500, usage_factor=0.05):
+    def outlet_temperature(self, temperature=None, inlet_pressure=None, gamma=None, efficiency=None):
         """
-        Estimates the maintenance costs based on usage (factor) and compressor type.
-
-        Args:
-            base_cost (float, optional): Base cost of maintenance. Defaults to 500 (units?).
-            usage_factor (float, optional): Usage factor impacting maintenance cost (unitless?). Defaults to 0.05.
+        Temperature of the gas behind the stage in Kelvin. An argument left out takes the value of the compressor.
         """
-        maintenance_cost = base_cost + (usage_factor * self.calculate_power())
-        return maintenance_cost
+        inlet_pressure, gamma, efficiency, temperature = self._values(inlet_pressure, gamma, efficiency, temperature)
+        rise = (self.discharge_pressure / inlet_pressure) ** ((gamma - 1.0) / gamma) - 1.0
+        return temperature * (1.0 + rise / efficiency)
 
-    def estimate_capex(self, base_cost_per_kw=800, material_factor={"Steel": 1.0, "Stainless Steel": 1.2}):
+    def estimate_capex(self, cost_per_kw, material_factor=1.0):
         """
-        Estimates the Capital Expenditure (CAPEX) based on power and material selection.
+        Capital expenditure = cost per kW of shaft power * power * factor for the material.
 
-        Args:
-            base_cost_per_kw (float, optional): Base cost per kW of compressor power. Defaults to 800.
-            material_factor (dict, optional): Material cost factor dictionary. Defaults to {"Steel": 1.0, "Stainless Steel": 1.2}.
+        Both figures are entries: take them from a quotation or from a source that you can name.
+        The result has the currency of cost_per_kw.
         """
-        if self.material not in material_factor:
-            raise ValueError("Material not supported for CAPEX estimation")
+        if cost_per_kw < 0 or material_factor <= 0:
+            raise ValueError("The cost per kW cannot be negative and the material factor must be above zero")
+        return cost_per_kw * self.calculate_power() * material_factor
 
-        power = self.calculate_power()
-        capex = base_cost_per_kw * power * material_factor[self.material]
-        return capex
-
-    def get_input():
+    def estimate_maintenance_cost(self, fixed_cost, cost_per_kw):
         """
-        Gets input parameters from the user.
+        Maintenance cost = fixed cost + cost per kW of shaft power * power.
+
+        Both figures are entries: take them from a quotation or from a source that you can name.
+        The result has the currency and the period (for example a year) of the two figures.
         """
-        while True:
-            try:
-                flow_rate = float(input("Enter flow rate (m^3/min): "))
-                discharge_pressure = float(input("Enter discharge pressure (bar): "))
-                efficiency = float(input("Enter efficiency (0 to 1): "))
-                material = input("Enter material (Steel/Stainless Steel): ")
-                cp = float(input("Enter specific heat ratio (optional, defaults to 1.4): ")) or 1.4
-                inlet_pressure = float(input("Enter inlet pressure (bar, optional, defaults to 1): ")) or 1.0
+        if fixed_cost < 0 or cost_per_kw < 0:
+            raise ValueError("Maintenance costs cannot be negative")
+        return fixed_cost + cost_per_kw * self.calculate_power()
 
-                if efficiency <= 0 or efficiency > 1:
-                    raise ValueError("Efficiency must be between 0 and 1")
 
-                return flow_rate, discharge_pressure, efficiency, material, cp, inlet_pressure
-            except ValueError as ve:
-                print("Invalid input:", ve)
+def read_number(prompt, default=None, optional=False):
+    """
+    Reads one number. An empty entry gives the default, or None if the entry is optional;
+    otherwise the question is asked again.
+    """
+    while True:
+        text = input(prompt).strip()
+        if not text and default is not None:
+            return default
+        if not text and optional:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            print("Please enter a number, with a point as the decimal sign.")
+
+
+def read_gamma(prompt="Enter the gas ({}) or its heat capacity ratio (empty: Air): "):
+    """
+    Reads the ratio of the heat capacities: the name of a gas of GAMMA, or a number.
+    """
+    names = {name.lower(): name for name in GAMMA}
+    while True:
+        text = input(prompt.format(", ".join(GAMMA))).strip()
+        if not text:
+            return "Air", GAMMA["Air"]
+        if text.lower() in names:
+            return names[text.lower()], GAMMA[names[text.lower()]]
+        try:
+            return "the gas", float(text)
+        except ValueError:
+            print("Please enter one of the names or a number, with a point as the decimal sign.")
+
+
+def get_input():
+    """
+    Gets the input parameters from the user and returns them with the compressor.
+    """
+    while True:
+        flow_rate = read_number("Enter flow rate at the inlet (m^3/min): ")
+        inlet_pressure = read_number("Enter inlet pressure (bar, empty: 1): ", 1.0)
+        discharge_pressure = read_number("Enter discharge pressure (bar): ")
+        temperature = read_number("Enter inlet temperature (K, empty: 298.15): ", 298.15)
+        efficiency = read_number("Enter isentropic efficiency (0 to 1): ")
+        gas, gamma = read_gamma()
+        material = input("Enter material (a label for the printout, empty: Steel): ").strip() or "Steel"
+        try:
+            compressor = Compressor(flow_rate, discharge_pressure, efficiency, material=material, gamma=gamma,
+                                    temperature=temperature, inlet_pressure=inlet_pressure)
+            return compressor, gas
+        except ValueError as ve:
+            print("Invalid input:", ve)
+
+
+def plot_power_vs_flow(compressor, flow_rates=range(50, 250, 10), efficiencies=(0.7, 0.8, 0.9)):
+    """
+    Demonstration: power against flow rate at different efficiencies, for the gas and the pressures of the compressor.
+    """
+    import matplotlib.pyplot as plt
+
+    plt.figure(figsize=(8, 6))
+    for eff in efficiencies:
+        powers = [Compressor(rate, compressor.discharge_pressure, eff, gamma=compressor.gamma,
+                             temperature=compressor.temperature, inlet_pressure=compressor.inlet_pressure).calculate_power()
+                  for rate in flow_rates]
+        plt.plot(list(flow_rates), powers, marker='o', label=f'Efficiency = {eff:.1f}')
+    plt.xlabel("Flow Rate at the Inlet (m^3/min)")
+    plt.ylabel("Power Consumption (kW)")
+    plt.title("Power vs. Flow Rate for Different Compressor Efficiencies")
+    plt.legend()
+    plt.grid(True)
+    plt.show()
+
 
 def main():
     """
     Example usage of the Compressor class with demonstration and graph.
     """
+    compressor, gas = get_input()
+
+    power = compressor.calculate_power()
+    t_out = compressor.outlet_temperature()
+    print("Required Power for {}: {:.2f} kW".format(gas, power))
+    print("Outlet Temperature: {:.1f} K ({:.1f} degrees C)".format(t_out, t_out - 273.15))
+
+    print("Costs are computed from your own figures. Leave an entry empty to skip the cost.")
+    cost_per_kw = read_number("Enter the cost per kW of shaft power (empty: skip): ", optional=True)
+    if cost_per_kw is not None:
+        material_factor = read_number("Enter the cost factor of the material (empty: 1): ", 1.0)
+        capex = compressor.estimate_capex(cost_per_kw, material_factor)
+        print("Estimated CAPEX for {} compressor: {:,.2f} (currency of your cost per kW)".format(compressor.material, capex))
+    fixed_cost = read_number("Enter the fixed maintenance cost (empty: skip): ", optional=True)
+    if fixed_cost is not None:
+        maintenance_per_kw = read_number("Enter the maintenance cost per kW (empty: 0): ", 0.0)
+        maintenance_cost = compressor.estimate_maintenance_cost(fixed_cost, maintenance_per_kw)
+        print("Estimated Maintenance Cost: {:,.2f} (currency and period of your figures)".format(maintenance_cost))
+
     try:
-        flow_rate, discharge_pressure, efficiency, material, cp, inlet_pressure = get_input()
-        compressor = Compressor(flow_rate, discharge_pressure, efficiency, material, cp, inlet_pressure)
-
-        power = compressor.calculate_power()
-        capex = compressor.estimate_capex()
-        maintenance_cost = compressor.estimate_maintenance_cost()
-
-        print("Required Power: {:.2f} kW".format(power))
-        print("Estimated CAPEX for {} compressor: ${:,.2f}".format(material, capex))
-
-        print("Estimated Maintenance Cost: ${:,.2f}".format(maintenance_cost))
-
-        # Demonstration: Power vs. Flow Rate at different efficiencies
-        flow_rates = range(50, 250, 10)  # Sample flow rates (m^3/min)
-        powers = []
-        efficiencies = [0.7, 0.8, 0.9]  # Different efficiencies to plot
-
-        for rate in flow_rates:
-            for eff in efficiencies:
-                comp = Compressor(rate, discharge_pressure, eff)  # Assuming constant discharge pressure
-                powers.append(comp.calculate_power(efficiency=eff))
-
-        # Plotting (assuming you have imported matplotlib.pyplot as plt)
-        plt.figure(figsize=(8, 6))
-        for i, eff in enumerate(efficiencies):
-            plt.plot(flow_rates, powers[i::len(efficiencies)], marker='o', label=f'Efficiency = {eff:.1f}')
-        plt.xlabel("Flow Rate (m^3/min)")
-        plt.ylabel("Power Consumption (kW)")
-        plt.title("Power vs. Flow Rate for Different Compressor Efficiencies")
-        plt.legend()
-        plt.grid(True)
-        plt.show()
-
-    except ValueError as ve:
-        print("Error:", ve)
+        plot_power_vs_flow(compressor)
+    except ImportError:
+        print("The graph needs matplotlib, which is not installed.")
 
 
 # This line executes the main function if this script is run directly
 if __name__ == "__main__":
     main()
-
